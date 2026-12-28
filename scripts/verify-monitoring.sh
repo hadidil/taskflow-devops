@@ -24,7 +24,9 @@ for datasource in prometheus loki; do
     python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["status"] == "OK", d; print(d["message"])'
 done
 
-for query in 'sum by (namespace) (up{job="taskflow"} == 1)' 'up{job="cadvisor"} == 1' 'container_memory_working_set_bytes{container="taskflow"}'; do
+for query in 'sum by (namespace) (up{job="taskflow"} == 1)' 'up{job="cadvisor"} == 1' \
+  'sum by (namespace) (container_memory_working_set_bytes{container="taskflow"})' \
+  'sum by (namespace) (rate(container_cpu_usage_seconds_total{container="taskflow"}[2m]))'; do
   "${curl_ca[@]}" -G --data-urlencode "query=$query" "$origin:9090/api/v1/query" |
     python3 -c 'import json,sys; r=json.load(sys.stdin); assert r["status"]=="success" and r["data"]["result"], r; print(r["data"]["result"][:4])'
 done

@@ -1,0 +1,73 @@
+name: Déployer TaskFlow
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      image:
+        required: true
+        type: string
+      version:
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: read
+      id-token: write
+    environment: ${{ inputs.target }}
+    concurrency:
+      group: taskflow-deploy-${{ inputs.target }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.7
+      - name: Vérifier que le commit est toujours en tête de branche
+        if: inputs.image != 'rollback'
+        run: |
+          current=$(git ls-remote origin "$GITHUB_REF" | cut -f1)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'Un commit plus récent a remplacé celui-ci.' >&2
+            exit 1
+          fi
+      - name: Déployer et vérifier via HTTPS
+        env:
+          TASKFLOW_API: ${{ vars.TASKFLOW_API }}
+          TASKFLOW_API_CA: ${{ vars.TASKFLOW_API_CA }}
+          TASKFLOW_CA_DATA: ${{ vars.TASKFLOW_CA }}
+          TASKFLOW_URL: ${{ vars.TASKFLOW_URL }}
+          TASKFLOW_VERSION: ${{ inputs.version }}
+          TASKFLOW_TARGET: ${{ inputs.target }}
+          TASKFLOW_IMAGE: ${{ inputs.image }}
+        run: |
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/taskflow.kubeconfig"
+          export TASKFLOW_CA="$RUNNER_TEMP/taskflow.ca.crt"
+          trap 'rm -f "$KUBECONFIG" "$TASKFLOW_CA"' EXIT
+          printf '%s' "$TASKFLOW_CA_DATA" | base64 -d > "$TASKFLOW_CA"
+          test -s "$TASKFLOW_CA"
+          [[ "$TASKFLOW_API" == https://* && -n "$TASKFLOW_API_CA" ]]
+          token=$(curl --fail --silent --show-error --max-time 10 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=taskflow-k3s" | jq -er .value)
+          echo "::add-mask::$token"
+          jq -n --arg api "$TASKFLOW_API" --arg ca "$TASKFLOW_API_CA" --arg token "$token" \
+            --arg namespace "$TASKFLOW_TARGET" '{
+            apiVersion: "v1", kind: "Config", "current-context": "taskflow",
+            clusters: [{name: "taskflow", cluster: {server: $api, "certificate-authority-data": $ca}}],
+            users: [{name: "ci", user: {token: $token}}],
+            contexts: [{name: "taskflow", context: {cluster: "taskflow", user: "ci", namespace: $namespace}}]
+          }' > "$KUBECONFIG"
+          bash scripts/deploy.sh "$TASKFLOW_TARGET" "$TASKFLOW_IMAGE"

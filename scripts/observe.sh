@@ -2,7 +2,14 @@
 set -euo pipefail
 kube=(/usr/local/bin/k3s kubectl -n monitoring)
 pids=()
-trap 'for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done' EXIT
+cleanup() {
+  for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+  wait || true
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 for pair in grafana:3000 prometheus:9090 alertmanager:9093 loki:3100; do
   "${kube[@]}" port-forward --address 127.0.0.1 "svc/${pair%:*}" "${pair#*:}" &
   pids+=("$!")

@@ -2,7 +2,16 @@
 
 Projet académique DevOps réalisé par **Hadil Maghnaoui — EMSI**.
 
-TaskFlow permet d’ajouter, d’afficher, de modifier, de terminer et de supprimer des tâches depuis une interface en français. FastAPI sert l’API et les fichiers HTML, CSS et JavaScript. Les tâches sont conservées en mémoire dans un seul processus et sont perdues au redémarrage.
+TaskFlow permet d’ajouter, d’afficher, de modifier, de terminer et de supprimer des tâches depuis une interface en français. FastAPI sert l’API et les fichiers HTML, CSS et JavaScript. Sur K3s, chaque environnement dispose d’une base SQLite persistante partagée par ses réplicas sur le même nœud. En lancement local, définir `TASKFLOW_DB` vers un fichier pour conserver les tâches après un redémarrage.
+
+## Déploiement et soutenance
+
+| Document | Contenu |
+| --- | --- |
+| [Guide d’installation](docs/INSTALLATION.md) | Azure, K3s, supervision, intégration GitHub et exploitation |
+| [Architecture](docs/ARCHITECTURE.md) | Flux, responsabilités, isolation et choix techniques |
+| [Rapport final](docs/RAPPORT_FINAL.md) | Correspondance avec le cahier des charges et résultats observés |
+| [Démo de soutenance](DEMO_SOUTENANCE.md) | Écrans, commandes, résultats attendus et questions |
 
 ## Démarrage sous Windows (PowerShell)
 

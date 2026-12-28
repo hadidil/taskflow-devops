@@ -9,9 +9,9 @@
     - {src: monitoring.yml.j2, dest: monitoring.yml}
 
 - name: Configurer les namespaces
-  ansible.builtin.command: "/usr/local/bin/k3s kubectl apply -f {{ workdir }}/namespaces.yml"
-  register: namespace_apply
-  changed_when: namespace_apply.stdout is search(' (created|configured)')
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/namespaces.yml"
 
 - name: Copier le matériel TLS et les paramètres d’alerte
   ansible.builtin.copy:
@@ -51,9 +51,9 @@
     loop_var: taskflow_env
 
 - name: Appliquer la supervision
-  ansible.builtin.command: "/usr/local/bin/k3s kubectl apply -f {{ workdir }}/monitoring.yml"
-  register: monitor_apply
-  changed_when: monitor_apply.stdout is search(' (created|configured)')
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/monitoring.yml"
 
 - name: Attendre la disponibilité des services
   ansible.builtin.command: "/usr/local/bin/k3s kubectl -n {{ item }} rollout status deployment --timeout=240s"

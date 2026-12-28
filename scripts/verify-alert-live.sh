@@ -20,9 +20,10 @@ trap cleanup EXIT
 "${kube[@]}" -n monitoring port-forward svc/prometheus 19090:9090 >/tmp/taskflow-alert-forward.log 2>&1 &
 portforward=$!
 query() {
-  curl -fsS --max-time 5 --cacert "$ca" -G --data-urlencode "query=$1" \
-    https://127.0.0.1:19090/api/v1/query |
-    python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(not bool(r["data"]["result"]))'
+  local response
+  response=$(curl -fsS --max-time 5 --cacert "$ca" -G --data-urlencode "query=$1" \
+    https://127.0.0.1:19090/api/v1/query 2>/dev/null) || return 1
+  python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(not bool(r["data"]["result"]))' <<<"$response"
 }
 wait_query() {
   local deadline=$((SECONDS + $2))
@@ -38,6 +39,8 @@ begin=$SECONDS
 "${kube[@]}" -n dev patch networkpolicy taskflow-https --type=json \
   -p '[{"op":"remove","path":"/spec/ingress/0/from/1"}]'
 test_started=true
+"${kube[@]}" -n dev rollout restart deployment/taskflow
+"${kube[@]}" -n dev rollout status deployment/taskflow --timeout=120s
 wait_query 'ALERTS{alertname="TaskFlowUnavailable",namespace="dev",alertstate="firing"}' 180
 printf 'TaskFlowUnavailable détectée après %s secondes\n' "$((SECONDS - begin))"
 restore

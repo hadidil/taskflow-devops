@@ -1,5 +1,5 @@
 ﻿param(
-    [ValidateSet('up', 'configure', 'plan', 'destroy', 'stop', 'start', 'ip')]
+    [ValidateSet('up', 'configure', 'recreate', 'plan', 'destroy', 'stop', 'start', 'ip')]
     [string]$Action = 'up',
     [string]$SourceIp,
     [string[]]$ApiRanges = @(),
@@ -10,7 +10,7 @@
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path $PSScriptRoot
-if ($Action -notin @('up', 'configure')) {
+if ($Action -notin @('up', 'configure', 'recreate')) {
     & "$PSScriptRoot/infra.ps1" $Action -SourceIp $SourceIp -ApiRanges $ApiRanges -Az $Az -Terraform $Terraform
     exit
 }
@@ -22,7 +22,10 @@ try {
         ssh-keygen -q -t ed25519 -N '""' -f .taskflow/operator
         if ($LASTEXITCODE -ne 0) { throw 'Échec de la création de la clé SSH locale.' }
     }
-    if ($Action -eq 'up') {
+    if ($Action -eq 'recreate') {
+        & "$PSScriptRoot/infra.ps1" destroy -SourceIp $SourceIp -ApiRanges $ApiRanges -Az $Az -Terraform $Terraform
+    }
+    if ($Action -in @('up', 'recreate')) {
         & "$PSScriptRoot/infra.ps1" up -SourceIp $SourceIp -ApiRanges $ApiRanges -Az $Az -Terraform $Terraform
     }
     $Ip = & "$PSScriptRoot/infra.ps1" ip -Az $Az
@@ -32,7 +35,7 @@ try {
         docker build --build-arg APP_VERSION=local -t $Image .
         if ($LASTEXITCODE -ne 0) { throw 'Échec de la construction de TaskFlow.' }
         docker save -o .taskflow/taskflow.tar $Image
-        if ($LASTEXITCODE -ne 0) { throw 'Échec de l’export de l’image OCI.' }
+        if ($LASTEXITCODE -ne 0) { throw "Échec de l’export de l’image OCI." }
     }
     $DockerArgs = @('run', '--rm', '--env', 'SMTP_CIDR', '--env', 'SMTP_PORT',
         '--mount', "type=bind,source=$Root,target=/work",

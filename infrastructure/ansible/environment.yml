@@ -13,6 +13,6 @@
     image: "{{ installed_image.stdout or taskflow_image }}"
 
 - name: Appliquer les ressources de l’environnement
-  ansible.builtin.command: "/usr/local/bin/k3s kubectl apply -f {{ workdir }}/{{ taskflow_env }}.yml"
-  register: app_apply
-  changed_when: app_apply.stdout is search(' (created|configured)')
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/{{ taskflow_env }}.yml"
