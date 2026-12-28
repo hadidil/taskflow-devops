@@ -1,0 +1,13 @@
+.venv/
+.git/
+.github/
+__pycache__/
+**/__pycache__/
+.pytest_cache/
+.coverage
+htmlcov/
+.env
+.env.*
+*.pyc
+tests/
+requirements-dev.txt
