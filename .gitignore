@@ -5,3 +5,11 @@ __pycache__/
 .coverage
 htmlcov/
 .env
+.taskflow/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.auto.tfvars
+coverage.xml
+.ruff_cache/

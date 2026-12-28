@@ -4,15 +4,17 @@ WORKDIR /app
 
 COPY requirements.txt .
 
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir --timeout 60 -r requirements.txt
 
-RUN useradd --create-home appuser
+RUN useradd --uid 10001 --create-home appuser
 
-COPY . .
+COPY main.py .
+COPY static/ static/
 
-USER appuser
+USER 10001:10001
 
-ENV APP_VERSION=1.0.0
+ARG APP_VERSION=1.0.0
+ENV APP_VERSION=${APP_VERSION}
 ENV PYTHONUNBUFFERED=1
 
 EXPOSE 8000
