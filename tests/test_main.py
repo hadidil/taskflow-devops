@@ -116,3 +116,27 @@ def test_server_error_is_counted():
     with TestClient(app, raise_server_exceptions=False) as client:
         assert client.get("/broken").status_code == 500
         assert 'taskflow_http_errors_total{route="/broken",status="500"} 1' in client.get("/metrics").text
+
+
+def test_replicas_share_persistent_tasks(monkeypatch, tmp_path):
+    monkeypatch.setenv("TASKFLOW_DB", str(tmp_path / "tasks.sqlite"))
+    with TestClient(create_app()) as first, TestClient(create_app()) as second:
+        task = first.post("/api/tasks", json={"title": "Partagée"}).json()
+        assert second.get("/api/tasks").json() == [task]
+        assert second.delete(f"/api/tasks/{2**63}").status_code == 404
+    with TestClient(create_app()) as restarted:
+        assert restarted.get("/api/tasks").json() == [task]
+
+
+def test_readiness_fails_when_storage_is_closed(monkeypatch):
+    monkeypatch.delenv("TASKFLOW_DB", raising=False)
+    app = create_app()
+
+    @app.post("/close-storage")
+    async def close_storage():
+        app.state.database.close()
+
+    with TestClient(app) as client:
+        assert client.post("/close-storage").status_code == 200
+        assert client.get("/health").status_code == 200
+        assert client.get("/ready").status_code == 503

@@ -1,0 +1,36 @@
+groups:
+  - name: taskflow
+    rules:
+      - alert: TaskFlowUnavailable
+        expr: |
+          (max by (namespace) (up{job="taskflow"}) == 0)
+          or absent(up{job="taskflow",namespace="dev"})
+          or absent(up{job="taskflow",namespace="staging"})
+          or absent(up{job="taskflow",namespace="prod"})
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "TaskFlow indisponible dans {{ $labels.namespace }}"
+      - alert: TaskFlowHighErrorRate
+        expr: |
+          (
+            sum by (namespace) (rate(taskflow_http_requests_total{job="taskflow",status=~"5..",route=~"/api/.*|/|unmatched"}[2m]))
+            / sum by (namespace) (rate(taskflow_http_requests_total{job="taskflow",route=~"/api/.*|/|unmatched"}[2m]))
+          ) > 0.05
+          and sum by (namespace) (rate(taskflow_http_requests_total{job="taskflow",route=~"/api/.*|/|unmatched"}[2m])) > 0.2
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Plus de 5 % de réponses 5xx dans {{ $labels.namespace }}"
+      - alert: TaskFlowHighLatency
+        expr: |
+          histogram_quantile(0.95, sum by (namespace, le) (
+            rate(taskflow_http_request_duration_seconds_bucket{job="taskflow",route=~"/api/.*|/|unmatched"}[2m])
+          )) > 0.3
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "La latence p95 dépasse 300 ms dans {{ $labels.namespace }}"

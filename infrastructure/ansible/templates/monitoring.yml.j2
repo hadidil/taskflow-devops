@@ -1,0 +1,303 @@
+{% set services = {
+  'prometheus': {'image': 'prom/prometheus:v3.5.3', 'port': 9090, 'path': '/-/ready', 'uid': 65534, 'storage': '2Gi',
+    'args': ['--config.file=/config/prometheus.yml', '--web.config.file=/config/web.yml', '--storage.tsdb.path=/data', '--storage.tsdb.retention.time=48h', '--storage.tsdb.retention.size=1GB']},
+  'alertmanager': {'image': 'prom/alertmanager:v0.28.1', 'port': 9093, 'path': '/-/ready', 'uid': 65534, 'storage': '1Gi',
+    'args': ['--config.file=/credentials/alertmanager.yml', '--web.config.file=/config/web.yml', '--storage.path=/data', '--cluster.listen-address=']},
+  'loki': {'image': 'grafana/loki:3.7.11', 'port': 3100, 'path': '/ready', 'uid': 10001, 'storage': '3Gi',
+    'args': ['-config.file=/config/loki.yml']},
+  'alloy': {'image': 'grafana/alloy:v1.14.2', 'port': 12345, 'uid': 473,
+    'args': ['run', '--server.http.listen-addr=0.0.0.0:12345', '--storage.path=/data', '/config/config.alloy']},
+  'grafana': {'image': 'grafana/grafana:12.4.3', 'port': 3000, 'path': '/api/health', 'uid': 472, 'storage': '1Gi'},
+} %}
+{% if smtp_demo | bool %}
+{% set services = services | combine({'mailpit': {'image': 'axllent/mailpit:v1.28.0', 'port': 8025, 'path': '/readyz', 'uid': 10001}}) %}
+{% endif %}
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: monitoring-config, namespace: monitoring}
+data:
+{% for file in lookup('ansible.builtin.fileglob', '/work/monitoring/config/*', wantlist=True) | sort %}
+  {{ file | basename }}: |
+{{ lookup('ansible.builtin.file', file) | indent(4, true) }}
+{% endfor %}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana-dashboard, namespace: monitoring}
+data:
+  taskflow.json: |
+{{ lookup('ansible.builtin.file', '/work/monitoring/dashboards/taskflow.json') | indent(4, true) }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: grafana-datasources, namespace: monitoring}
+data:
+  datasources.yml: |
+{% filter indent(4, true) %}
+{% include 'datasources.yml.j2' %}
+{% endfilter %}
+
+{% for name, svc in services.items() %}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: {{ name }}, namespace: monitoring}
+automountServiceAccountToken: false
+{% if svc.storage is defined %}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: {{ name }}, namespace: monitoring}
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: {{ svc.storage }}}
+{% endif %}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: {{ name }}, namespace: monitoring}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels: {app: {{ name }}}
+  template:
+    metadata:
+      labels: {app: {{ name }}}
+{% if name in ['prometheus', 'alertmanager', 'loki', 'alloy', 'grafana'] %}
+      annotations:
+        taskflow/config: "{{ lookup('ansible.builtin.file', '/work/.taskflow/pki/monitoring.crt') | hash('sha256') }}-{{ lookup('ansible.builtin.pipe', 'find /work/monitoring/config /work/monitoring/dashboards -type f -exec sha256sum {} + | sort | sha256sum') | trim | replace('  -', '') }}"
+{% endif %}
+{% if name == 'alertmanager' %}
+        taskflow/alert-config: "{{ lookup('ansible.builtin.file', '/work/.taskflow/pki/alertmanager.yml') | hash('sha256') }}"
+{% endif %}
+    spec:
+      serviceAccountName: {{ name }}
+      automountServiceAccountToken: {{ 'true' if name in ['prometheus', 'alloy'] else 'false' }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ svc.uid }}
+        runAsGroup: {{ svc.uid }}
+        fsGroup: {{ svc.uid }}
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: {{ name }}
+          image: {{ svc.image }}
+{% if svc.args is defined %}
+          args: {{ svc.args | to_json }}
+{% endif %}
+          ports:
+            - {containerPort: {{ svc.port }}, name: {{ 'http' if name == 'alloy' else 'https' }}}
+{% if name == 'mailpit' %}
+            - {containerPort: 1025, name: smtp}
+          env:
+            - {name: MP_SMTP_TLS_CERT, value: /tls/tls.crt}
+            - {name: MP_SMTP_TLS_KEY, value: /tls/tls.key}
+            - {name: MP_SMTP_REQUIRE_STARTTLS, value: "true"}
+            - {name: MP_UI_TLS_CERT, value: /tls/tls.crt}
+            - {name: MP_UI_TLS_KEY, value: /tls/tls.key}
+            - {name: MP_DATABASE, value: /data/mailpit.db}
+{% elif name == 'grafana' %}
+          env:
+            - {name: GF_SERVER_PROTOCOL, value: https}
+            - {name: GF_SERVER_CERT_FILE, value: /tls/tls.crt}
+            - {name: GF_SERVER_CERT_KEY, value: /tls/tls.key}
+            - {name: GF_ANALYTICS_REPORTING_ENABLED, value: "false"}
+            - {name: GF_PLUGINS_PREINSTALL_DISABLED, value: "true"}
+            - {name: GF_SECURITY_ADMIN_PASSWORD__FILE, value: /credentials/grafana-password}
+            - {name: GF_PATHS_DATA, value: /data}
+{% endif %}
+{% if svc.path is defined %}
+          readinessProbe:
+            httpGet: {path: {{ svc.path }}, port: {{ svc.port }}, scheme: HTTPS}
+            periodSeconds: 5
+{% else %}
+          readinessProbe:
+            httpGet: {path: /-/ready, port: {{ svc.port }}}
+            periodSeconds: 5
+{% endif %}
+          resources:
+            requests: {cpu: 50m, memory: 96Mi}
+            limits: {cpu: 750m, memory: 768Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: tls, mountPath: /tls, readOnly: true}
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+{% if name in ['grafana', 'alertmanager'] %}
+            - {name: credentials, mountPath: /credentials, readOnly: true}
+{% endif %}
+{% if name == 'grafana' %}
+            - {name: dashboards, mountPath: /dashboards, readOnly: true}
+            - {name: config, mountPath: /etc/grafana/provisioning/dashboards/taskflow.yml, subPath: dashboards.yml, readOnly: true}
+            - {name: datasources, mountPath: /etc/grafana/provisioning/datasources, readOnly: true}
+{% endif %}
+      volumes:
+        - name: config
+          configMap: {name: monitoring-config}
+        - name: tls
+          secret: {secretName: platform-tls, defaultMode: 288}
+        - name: data
+{% if svc.storage is defined %}
+          persistentVolumeClaim: {claimName: {{ name }}}
+{% else %}
+          emptyDir: {}
+{% endif %}
+        - name: tmp
+          emptyDir: {}
+{% if name in ['grafana', 'alertmanager'] %}
+        - name: credentials
+          secret:
+            secretName: monitoring-credentials
+            defaultMode: 288
+            items:
+              - {key: {{ 'grafana-password' if name == 'grafana' else 'alertmanager.yml' }}, path: {{ 'grafana-password' if name == 'grafana' else 'alertmanager.yml' }}}
+{% endif %}
+{% if name == 'grafana' %}
+        - name: dashboards
+          configMap: {name: grafana-dashboard}
+        - name: datasources
+          configMap: {name: grafana-datasources}
+{% endif %}
+{% if name != 'alloy' %}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: {{ name }}, namespace: monitoring}
+spec:
+  selector: {app: {{ name }}}
+  ports:
+    - {name: https, port: {{ svc.port }}, targetPort: https}
+{% if name == 'mailpit' %}
+    - {name: smtp, port: 1025, targetPort: smtp}
+{% endif %}
+{% endif %}
+{% endfor %}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: taskflow-prometheus}
+rules:
+  - apiGroups: [""]
+    resources: [nodes, nodes/proxy]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: taskflow-prometheus}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: taskflow-prometheus}
+subjects:
+  - {kind: ServiceAccount, name: prometheus, namespace: monitoring}
+{% for ns in namespaces %}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: taskflow-prometheus, namespace: {{ ns }}}
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: taskflow-prometheus, namespace: {{ ns }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: taskflow-prometheus}
+subjects:
+  - {kind: ServiceAccount, name: prometheus, namespace: monitoring}
+{% endfor %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: default-deny, namespace: monitoring}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: dns, namespace: monitoring}
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: kubernetes-api, namespace: monitoring}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: app, operator: In, values: [prometheus, alloy]}
+  policyTypes: [Egress]
+  egress:
+    - to: [{ipBlock: {cidr: 10.43.0.1/32}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to: [{ipBlock: {cidr: 10.0.1.0/24}}]
+      ports: [{protocol: TCP, port: 6443}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: scrape-taskflow, namespace: monitoring}
+spec:
+  podSelector: {matchLabels: {app: prometheus}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchExpressions:
+              - {key: kubernetes.io/metadata.name, operator: In, values: {{ namespaces | to_json }}}
+          podSelector: {matchLabels: {app: taskflow}}
+      ports: [{protocol: TCP, port: 8000}]
+{% set links = [('prometheus', 'alertmanager', 9093), ('grafana', 'prometheus', 9090), ('grafana', 'loki', 3100), ('alloy', 'loki', 3100)] %}
+{% if smtp_demo | bool %}
+{% set links = links + [('alertmanager', 'mailpit', 1025)] %}
+{% endif %}
+{% for client, server, port in links %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ client }}-to-{{ server }}, namespace: monitoring}
+spec:
+  podSelector: {matchLabels: {app: {{ client }}}}
+  policyTypes: [Egress]
+  egress:
+    - to: [{podSelector: {matchLabels: {app: {{ server }}}}}]
+      ports: [{protocol: TCP, port: {{ port }}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: {{ server }}-from-{{ client }}, namespace: monitoring}
+spec:
+  podSelector: {matchLabels: {app: {{ server }}}}
+  policyTypes: [Ingress]
+  ingress:
+    - from: [{podSelector: {matchLabels: {app: {{ client }}}}}]
+      ports: [{protocol: TCP, port: {{ port }}}]
+{% endfor %}
+{% if not smtp_demo | bool %}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata: {name: alertmanager-smtp, namespace: monitoring}
+spec:
+  podSelector: {matchLabels: {app: alertmanager}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: {{ smtp_cidr }}
+      ports: [{protocol: TCP, port: {{ smtp_port | default(587) }}}]
+{% endif %}

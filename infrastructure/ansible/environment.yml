@@ -1,0 +1,18 @@
+---
+- name: Récupérer l’image déjà promue
+  ansible.builtin.command: '/usr/local/bin/k3s kubectl -n {{ taskflow_env }} get deployment taskflow --ignore-not-found -o jsonpath={.spec.template.spec.containers[0].image}'
+  register: installed_image
+  changed_when: false
+
+- name: Rendre les ressources de l’environnement
+  ansible.builtin.template:
+    src: app.yml.j2
+    dest: "{{ workdir }}/{{ taskflow_env }}.yml"
+    mode: '0600'
+  vars:
+    image: "{{ installed_image.stdout or taskflow_image }}"
+
+- name: Appliquer les ressources de l’environnement
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/{{ taskflow_env }}.yml"

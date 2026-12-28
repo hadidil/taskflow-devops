@@ -1,0 +1,62 @@
+---
+- name: Rendre les ressources d’initialisation
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ workdir }}/{{ item.dest }}"
+    mode: '0600'
+  loop:
+    - {src: namespaces.yml.j2, dest: namespaces.yml}
+    - {src: monitoring.yml.j2, dest: monitoring.yml}
+
+- name: Configurer les namespaces
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/namespaces.yml"
+
+- name: Copier le matériel TLS et les paramètres d’alerte
+  ansible.builtin.copy:
+    src: "/work/.taskflow/pki/{{ item }}"
+    dest: "{{ workdir }}/{{ item }}"
+    mode: '0600'
+  loop: [alertmanager.yml, grafana-password]
+  no_log: true
+
+- name: Appliquer les Secrets TLS et Grafana
+  ansible.builtin.shell: |
+    set -o pipefail
+    kube=/usr/local/bin/k3s
+    {% if item == 'monitoring' %}
+    "$kube" kubectl -n monitoring create secret generic monitoring-credentials \
+      --from-file=alertmanager.yml --from-file=grafana-password \
+      --dry-run=client -o yaml | "$kube" kubectl apply --server-side -f -
+    {% endif %}
+  args:
+    executable: /bin/bash
+    chdir: "{{ workdir }}"
+  loop: [monitoring]
+  register: secret_apply
+  changed_when: secret_apply.stdout is search(' (created|configured)')
+  no_log: true
+
+- name: Appliquer les certificats propres à chaque namespace
+  ansible.builtin.include_tasks: tls.yml
+  loop: "{{ namespaces + ['monitoring'] }}"
+  loop_control:
+    loop_var: tls_namespace
+
+- name: Rendre puis appliquer chaque environnement
+  ansible.builtin.include_tasks: environment.yml
+  loop: "{{ namespaces }}"
+  loop_control:
+    loop_var: taskflow_env
+
+- name: Appliquer la supervision
+  ansible.builtin.include_tasks: apply.yml
+  vars:
+    manifest: "{{ workdir }}/monitoring.yml"
+
+- name: Attendre la disponibilité des services
+  ansible.builtin.command: "/usr/local/bin/k3s kubectl -n {{ item }} rollout status deployment --timeout=240s"
+  loop: "{{ namespaces + ['monitoring'] }}"
+  changed_when: false
+  tags: [rollout]

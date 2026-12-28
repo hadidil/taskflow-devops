@@ -1,0 +1,15 @@
+apiVersion: 1
+datasources:
+{% for name, port in [('prometheus', 9090), ('loki', 3100)] %}
+  - name: {{ name }}
+    uid: {{ name }}
+    type: {{ name }}
+    access: proxy
+    url: https://{{ name }}.monitoring.svc:{{ port }}
+    isDefault: {{ 'true' if name == 'prometheus' else 'false' }}
+    jsonData:
+      tlsAuthWithCACert: true
+    secureJsonData:
+      tlsCACert: |
+{{ lookup('ansible.builtin.file', '/work/.taskflow/pki/ca.crt') | indent(8, true) }}
+{% endfor %}

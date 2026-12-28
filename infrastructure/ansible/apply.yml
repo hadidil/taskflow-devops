@@ -1,0 +1,10 @@
+---
+- name: Comparer le manifeste avec les ressources actives
+  ansible.builtin.command: "/usr/local/bin/k3s kubectl diff -f {{ manifest }}"
+  register: manifest_diff
+  changed_when: false
+  failed_when: manifest_diff.rc not in [0, 1]
+
+- name: Appliquer le manifeste seulement en cas de différence
+  ansible.builtin.command: "/usr/local/bin/k3s kubectl apply -f {{ manifest }}"
+  when: manifest_diff.rc == 1
