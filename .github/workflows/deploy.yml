@@ -1,0 +1,129 @@
+name: Déployer TaskFlow
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        required: true
+        type: string
+      image:
+        required: true
+        type: string
+      version:
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: read
+      id-token: write
+      packages: read
+    environment: ${{ inputs.target }}
+    concurrency:
+      group: taskflow-deploy-${{ inputs.target }}
+      cancel-in-progress: false
+    env:
+      AZURE_NSG_RULE: ${{ vars.AZURE_NSG_RULE }}
+      AZURE_NSG_PRIORITY: ${{ vars.AZURE_NSG_PRIORITY }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.7
+      - name: Vérifier que le commit est toujours en tête de branche
+        if: inputs.image != 'rollback'
+        run: |
+          current=$(git ls-remote origin "$GITHUB_REF" | cut -f1)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'Un commit plus récent a remplacé celui-ci.' >&2
+            exit 1
+          fi
+      - name: Déterminer l’IPv4 de sortie du runner
+        id: runner_ip
+        run: |
+          cidr=$(bash scripts/deployment-firewall.sh address)
+          printf '%s\n' "$cidr" > "$RUNNER_TEMP/taskflow-runner-cidr.txt"
+          printf 'cidr=%s\n' "$cidr" >> "$GITHUB_OUTPUT"
+      - name: Publier le CIDR pour une ouverture manuelle limitée
+        if: vars.AZURE_CLIENT_ID == ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: taskflow-runner-cidr-${{ inputs.target }}
+          path: ${{ runner.temp }}/taskflow-runner-cidr.txt
+          retention-days: 1
+      - name: Ouvrir une session Azure fédérée
+        id: azure_login
+        if: vars.AZURE_CLIENT_ID != ''
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Autoriser temporairement cette seule adresse
+        if: steps.azure_login.outcome == 'success'
+        env:
+          RUNNER_CIDR: ${{ steps.runner_ip.outputs.cidr }}
+        run: bash scripts/deployment-firewall.sh open
+      - name: Vérifier la connectivité TLS et la disponibilité de K3s
+        env:
+          TASKFLOW_API: ${{ vars.TASKFLOW_API }}
+          TASKFLOW_API_CA: ${{ vars.TASKFLOW_API_CA }}
+        run: |
+          umask 077
+          ca=$(mktemp)
+          trap 'rm -f "$ca"' EXIT
+          [[ "$TASKFLOW_API" == https://* && -n "$TASKFLOW_API_CA" ]]
+          printf '%s' "$TASKFLOW_API_CA" | base64 -d > "$ca"
+          deadline=$((SECONDS + 220))
+          while (( SECONDS < deadline )); do
+            if curl --fail --silent --connect-timeout 3 --max-time 5 \
+              --cacert "$ca" "$TASKFLOW_API/readyz" >/dev/null; then
+              echo 'API K3s accessible en TLS.'
+              exit 0
+            fi
+            sleep 5
+          done
+          curl --fail --silent --show-error --connect-timeout 5 --max-time 8 --cacert "$ca" "$TASKFLOW_API/readyz"
+          exit 1
+      - name: Déployer et vérifier via HTTPS
+        env:
+          TASKFLOW_API: ${{ vars.TASKFLOW_API }}
+          TASKFLOW_API_CA: ${{ vars.TASKFLOW_API_CA }}
+          TASKFLOW_CA_DATA: ${{ vars.TASKFLOW_CA }}
+          TASKFLOW_URL: ${{ vars.TASKFLOW_URL }}
+          TASKFLOW_VERSION: ${{ inputs.version }}
+          TASKFLOW_TARGET: ${{ inputs.target }}
+          TASKFLOW_IMAGE: ${{ inputs.image }}
+          TASKFLOW_GHCR_TOKEN: ${{ github.token }}
+          TASKFLOW_GHCR_USER: ${{ github.actor }}
+        run: |
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/taskflow.kubeconfig"
+          export TASKFLOW_CA="$RUNNER_TEMP/taskflow.ca.crt"
+          trap 'rm -f "$KUBECONFIG" "$TASKFLOW_CA"' EXIT
+          printf '%s' "$TASKFLOW_CA_DATA" | base64 -d > "$TASKFLOW_CA"
+          test -s "$TASKFLOW_CA"
+          [[ "$TASKFLOW_API" == https://* && -n "$TASKFLOW_API_CA" ]]
+          token=$(curl --fail --silent --show-error --max-time 10 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=taskflow-k3s" | jq -er .value)
+          echo "::add-mask::$token"
+          jq -n --arg api "$TASKFLOW_API" --arg ca "$TASKFLOW_API_CA" --arg token "$token" \
+            --arg namespace "$TASKFLOW_TARGET" '{
+            apiVersion: "v1", kind: "Config", "current-context": "taskflow",
+            clusters: [{name: "taskflow", cluster: {server: $api, "certificate-authority-data": $ca}}],
+            users: [{name: "ci", user: {token: $token}}],
+            contexts: [{name: "taskflow", context: {cluster: "taskflow", user: "ci", namespace: $namespace}}]
+          }' > "$KUBECONFIG"
+          bash scripts/deploy.sh "$TASKFLOW_TARGET" "$TASKFLOW_IMAGE"
+      - name: Refermer la règle NSG du déploiement
+        if: always() && steps.azure_login.outcome == 'success'
+        run: bash scripts/deployment-firewall.sh close

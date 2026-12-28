@@ -1,0 +1,21 @@
+---
+- name: Copier le certificat et la clé
+  ansible.builtin.copy:
+    src: "/work/.taskflow/pki/{{ item }}"
+    dest: "{{ workdir }}/{{ item }}"
+    mode: '0600'
+  loop: [ca.crt, "{{ tls_namespace }}.crt", "{{ tls_namespace }}.key"]
+  no_log: true
+
+- name: Appliquer le Secret TLS
+  ansible.builtin.shell: |
+    set -o pipefail
+    /usr/local/bin/k3s kubectl -n {{ tls_namespace }} create secret generic platform-tls --type=kubernetes.io/tls \
+      --from-file=tls.crt={{ tls_namespace }}.crt --from-file=tls.key={{ tls_namespace }}.key --from-file=ca.crt \
+      --dry-run=client -o yaml | /usr/local/bin/k3s kubectl apply --server-side -f -
+  args:
+    executable: /bin/bash
+    chdir: "{{ workdir }}"
+  register: tls_apply
+  changed_when: tls_apply.stdout is search(' (created|configured)')
+  no_log: true

@@ -1,0 +1,246 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+data:
+  TASKFLOW_DB: /data/tasks.sqlite
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+spec:
+  storageClassName: local-path
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+spec:
+  revisionHistoryLimit: 5
+  progressDeadlineSeconds: 150
+  strategy:
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app: taskflow
+  template:
+    metadata:
+      labels:
+        app: taskflow
+      annotations:
+        taskflow/tls: "{{ lookup('ansible.builtin.file', '/work/.taskflow/pki/' + taskflow_env + '.crt') | hash('sha256') }}"
+    spec:
+      serviceAccountName: taskflow
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: taskflow-ghcr
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: taskflow
+          image: {{ image }}
+          imagePullPolicy: IfNotPresent
+          command: [python, -m, uvicorn, main:app]
+          args:
+            - --host=0.0.0.0
+            - --port=8000
+            - --no-access-log
+            - --ssl-keyfile=/tls/tls.key
+            - --ssl-certfile=/tls/tls.crt
+          ports:
+            - {name: https, containerPort: 8000}
+          envFrom:
+            - configMapRef: {name: taskflow}
+          startupProbe:
+            httpGet: {path: /health, port: https, scheme: HTTPS}
+            failureThreshold: 20
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /health, port: https, scheme: HTTPS}
+            periodSeconds: 10
+          readinessProbe:
+            httpGet: {path: /ready, port: https, scheme: HTTPS}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 100m, memory: 96Mi}
+            limits: {cpu: 400m, memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: data, mountPath: /data}
+            - {name: tls, mountPath: /tls, readOnly: true}
+      volumes:
+        - name: data
+          persistentVolumeClaim: {claimName: taskflow}
+        - name: tls
+          secret: {secretName: platform-tls, defaultMode: 288}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+  annotations:
+    traefik.ingress.kubernetes.io/service.serversscheme: https
+    traefik.ingress.kubernetes.io/service.serverstransport: "{{ taskflow_env }}-taskflow@kubernetescrd"
+spec:
+  selector: {app: taskflow}
+  ports:
+    - {name: https, port: 443, targetPort: https}
+---
+apiVersion: traefik.io/v1alpha1
+kind: ServersTransport
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+spec:
+  serverName: taskflow.{{ taskflow_env }}.svc
+  rootCAsSecrets: [platform-tls]
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+spec:
+  ingressClassName: traefik
+  tls:
+    - hosts: [{{ taskflow_env }}.{{ ansible_host }}.sslip.io]
+      secretName: platform-tls
+  rules:
+    - host: {{ taskflow_env }}.{{ ansible_host }}.sslip.io
+      http:
+        paths:
+{% for path in ['/', '/health', '/ready', '/version', '/docs', '/openapi.json', '/api', '/static'] %}
+          - path: {{ path }}
+            pathType: {{ 'Prefix' if path in ['/api', '/static'] else 'Exact' }}
+            backend:
+              service:
+                name: taskflow
+                port: {name: https}
+{% endfor %}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: taskflow
+  namespace: {{ taskflow_env }}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: taskflow}
+  minReplicas: {{ 2 if taskflow_env == 'prod' else 1 }}
+  maxReplicas: {{ 4 if taskflow_env == 'prod' else 3 }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target: {type: Utilization, averageUtilization: 65}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: taskflow-default-deny
+  namespace: {{ taskflow_env }}
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: taskflow-https
+  namespace: {{ taskflow_env }}
+spec:
+  podSelector: {matchLabels: {app: taskflow}}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: traefik}}
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+          podSelector: {matchLabels: {app: prometheus}}
+      ports:
+        - {protocol: TCP, port: 8000}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: taskflow-cd
+  namespace: {{ taskflow_env }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: taskflow-cd
+  namespace: {{ taskflow_env }}
+rules:
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [taskflow]
+    verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [taskflow-ghcr]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: taskflow-cd
+  namespace: {{ taskflow_env }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: taskflow-cd
+subjects:
+  - {kind: ServiceAccount, name: taskflow-cd, namespace: {{ taskflow_env }}}
+  - {kind: User, name: "github-taskflow:{{ taskflow_env }}", apiGroup: rbac.authorization.k8s.io}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: alloy-taskflow-logs
+  namespace: {{ taskflow_env }}
+rules:
+  - apiGroups: [""]
+    resources: [pods, pods/log]
+    verbs: [get, list, watch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: alloy-taskflow-logs
+  namespace: {{ taskflow_env }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: alloy-taskflow-logs
+subjects:
+  - {kind: ServiceAccount, name: alloy, namespace: monitoring}

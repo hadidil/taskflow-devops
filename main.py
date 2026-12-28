@@ -1,6 +1,8 @@
 import json
 import os
+import sqlite3
 from collections import Counter
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from time import perf_counter
 from typing import Annotated
@@ -28,10 +30,30 @@ class Task(TaskInput):
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="TaskFlow", version=os.getenv("APP_VERSION", "1.0.0"))
+    database_path = os.getenv("TASKFLOW_DB", ":memory:")
+    schema = """
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            completed INTEGER NOT NULL
+        )
+    """
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        with closing(sqlite3.connect(database_path, timeout=5)) as database:
+            database.row_factory = sqlite3.Row
+            if database_path != ":memory:":
+                database.execute("PRAGMA journal_mode = WAL")
+            with database:
+                database.execute(schema)
+            app.state.database = database
+            yield
+
+    app = FastAPI(
+        title="TaskFlow", version=os.getenv("APP_VERSION", "1.0.0"), lifespan=lifespan,
+    )
     app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
-    tasks: dict[int, Task] = {}
-    next_id = 1
 
     requests: Counter[tuple[str, int]] = Counter()
     latency_count: Counter[str] = Counter()
@@ -73,6 +95,10 @@ def create_app() -> FastAPI:
 
     @app.get("/ready")
     async def ready():
+        try:
+            app.state.database.execute("SELECT id FROM tasks LIMIT 1").fetchone()
+        except sqlite3.Error as exc:
+            raise HTTPException(status_code=503, detail="Stockage indisponible.") from exc
         return {"status": "ready"}
 
     @app.get("/version")
@@ -104,34 +130,43 @@ def create_app() -> FastAPI:
         output = "\n".join(request_lines + error_lines + latency_lines) + "\n"
         return Response(output, media_type="text/plain; version=0.0.4")
 
-    def find_task(task_id: int) -> Task:
-        if task_id not in tasks:
+    def task_from_row(row: sqlite3.Row) -> Task:
+        return Task(id=row["id"], title=row["title"], completed=bool(row["completed"]))
+
+    def require_task(cursor: sqlite3.Cursor) -> None:
+        if cursor.rowcount == 0:
             raise HTTPException(status_code=404, detail="Tâche introuvable.")
-        return tasks[task_id]
+
+    def sqlite_id(task_id: int) -> int:
+        # Values outside SQLite's INTEGER range cannot match an existing task.
+        return task_id if 0 < task_id <= 2**63 - 1 else 0
 
     @app.get("/api/tasks")
     async def list_tasks() -> list[Task]:
-        return list(tasks.values())
+        rows = app.state.database.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        return [task_from_row(row) for row in rows]
 
     @app.post("/api/tasks", status_code=201)
     async def create_task(data: TaskInput) -> Task:
-        nonlocal next_id
-        task = Task(id=next_id, **data.model_dump())
-        tasks[task.id] = task
-        next_id += 1
-        return task
+        with app.state.database as database:
+            cursor = database.execute(
+                "INSERT INTO tasks (title, completed) VALUES (?, ?)", (data.title, data.completed),
+            )
+            return Task(id=cursor.lastrowid, **data.model_dump())
 
     @app.put("/api/tasks/{task_id}")
     async def update_task(task_id: int, data: TaskInput) -> Task:
-        find_task(task_id)
-        task = Task(id=task_id, **data.model_dump())
-        tasks[task_id] = task
-        return task
+        with app.state.database as database:
+            require_task(database.execute(
+                "UPDATE tasks SET title = ?, completed = ? WHERE id = ?",
+                (data.title, data.completed, sqlite_id(task_id)),
+            ))
+        return Task(id=task_id, **data.model_dump())
 
     @app.delete("/api/tasks/{task_id}", status_code=204)
     async def delete_task(task_id: int):
-        find_task(task_id)
-        del tasks[task_id]
+        with app.state.database as database:
+            require_task(database.execute("DELETE FROM tasks WHERE id = ?", (sqlite_id(task_id),)))
 
     return app
 
