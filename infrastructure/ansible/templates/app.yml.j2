@@ -49,6 +49,8 @@ spec:
     spec:
       serviceAccountName: taskflow
       automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: taskflow-ghcr
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -203,6 +205,10 @@ rules:
     resources: [deployments]
     resourceNames: [taskflow]
     verbs: [get, list, watch, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [taskflow-ghcr]
+    verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

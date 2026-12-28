@@ -20,6 +20,19 @@ if [[ ! $target =~ ^ghcr\.io/hadidil/taskflow-devops@sha256:[0-9a-f]{64}$ && $ro
   exit 2
 fi
 
+patch_registry() {
+  jq -c '{stringData: {".dockerconfigjson": (. | tojson)}}' |
+    kubectl --request-timeout=8s -n "$namespace" patch secret taskflow-ghcr \
+      --type=merge --patch-file=/dev/stdin -o name
+}
+
+if [[ -n ${TASKFLOW_GHCR_TOKEN:-} ]]; then
+  trap 'printf "%s\n" "{\"auths\":{}}" | patch_registry >/dev/null || echo "Échec du nettoyage du Secret GHCR." >&2' EXIT
+  jq -n '{auths: {"ghcr.io": {
+    auth: ((env.TASKFLOW_GHCR_USER + ":" + env.TASKFLOW_GHCR_TOKEN) | @base64)
+  }}}' | patch_registry >/dev/null
+fi
+
 set_release() {
   local image=$1 retained=$2
   local patch
