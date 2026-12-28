@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TaskFlow</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header><h1>TaskFlow</h1></header>
+    <form id="task-form">
+      <label for="title">Nouvelle tâche</label>
+      <div class="controls">
+        <input id="title" name="title" required maxlength="120">
+        <button id="save" class="primary" type="submit">Ajouter</button>
+        <button id="cancel" type="button" hidden>Annuler</button>
+      </div>
+    </form>
+    <section aria-labelledby="task-heading">
+      <h2 id="task-heading">Mes tâches</h2>
+      <p id="status" role="status">Chargement…</p>
+      <ul id="tasks"></ul>
+    </section>
+  </main>
+  <template id="task-template">
+    <label><input type="checkbox"><span></span></label>
+    <div class="actions">
+      <button type="button" class="edit">Modifier</button>
+      <button type="button" class="delete">Supprimer</button>
+    </div>
+  </template>
+</body>
+</html>
