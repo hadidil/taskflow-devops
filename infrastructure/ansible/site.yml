@@ -1,0 +1,140 @@
+---
+- name: Configurer le nœud TaskFlow
+  hosts: all
+  become: true
+  gather_facts: false
+  vars:
+    k3s_version: v1.34.7+k3s1
+    workdir: /opt/taskflow
+    namespaces: [dev, staging, prod]
+    taskflow_image: taskflow:local
+    smtp_demo: true
+  tasks:
+    - name: Attendre le démarrage de SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 180
+
+    - name: Installer les dépendances hôte
+      ansible.builtin.apt:
+        name: [ca-certificates, curl, openssl]
+        state: present
+        update_cache: true
+        cache_valid_time: 86400
+
+    - name: Créer les répertoires de configuration
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0700'
+      loop: [/etc/rancher/k3s, "{{ workdir }}"]
+
+    - name: Configurer l’identité fédérée GitHub
+      ansible.builtin.copy:
+        src: github-auth.yml
+        dest: /etc/rancher/k3s/github-auth.yml
+        mode: '0600'
+      notify: Redémarrer K3s
+
+    - name: Configurer K3s et le chiffrement des Secrets
+      ansible.builtin.copy:
+        dest: /etc/rancher/k3s/config.yaml
+        mode: '0600'
+        content: |
+          write-kubeconfig-mode: "0600"
+          secrets-encryption: true
+          tls-san:
+            - "{{ ansible_host }}"
+          kube-apiserver-arg:
+            - authentication-config=/etc/rancher/k3s/github-auth.yml
+      notify: Redémarrer K3s
+
+    - name: Télécharger le binaire K3s et vérifier le condensat de la release
+      ansible.builtin.get_url:
+        url: "https://github.com/k3s-io/k3s/releases/download/{{ k3s_version }}/k3s"
+        checksum: "sha256:https://github.com/k3s-io/k3s/releases/download/{{ k3s_version }}/sha256sum-amd64.txt"
+        dest: /usr/local/bin/k3s
+        mode: '0755'
+      notify: Redémarrer K3s
+
+    - name: Déclarer le service systemd
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/k3s.service
+        mode: '0644'
+        content: |
+          [Unit]
+          Description=K3s TaskFlow
+          Wants=network-online.target
+          After=network-online.target
+          [Service]
+          Type=notify
+          ExecStart=/usr/local/bin/k3s server
+          Delegate=yes
+          KillMode=process
+          Restart=always
+          RestartSec=5s
+          LimitNOFILE=1048576
+          TasksMax=infinity
+          [Install]
+          WantedBy=multi-user.target
+      notify: Redémarrer K3s
+
+    - name: Appliquer la configuration du service
+      ansible.builtin.meta: flush_handlers
+
+    - name: Attendre l’API Kubernetes
+      ansible.builtin.command: /usr/local/bin/k3s kubectl get --raw=/readyz
+      register: api
+      until: api.rc == 0
+      retries: 40
+      delay: 5
+      changed_when: false
+
+    - name: Activer et vérifier le service K3s
+      ansible.builtin.systemd:
+        name: k3s
+        state: started
+        enabled: true
+
+    - name: Attendre les CRD Traefik
+      ansible.builtin.command: /usr/local/bin/k3s kubectl get crd serverstransports.traefik.io
+      register: traefik
+      until: traefik.rc == 0
+      retries: 40
+      delay: 5
+      changed_when: false
+
+    - name: Inspecter l’image locale dans containerd
+      ansible.builtin.command: /usr/local/bin/k3s ctr images check name==docker.io/library/taskflow:local
+      register: local_image
+      changed_when: false
+      when: taskflow_image == 'taskflow:local'
+      tags: [local-image]
+
+    - name: Importer l’image locale lors de sa première installation
+      tags: [local-image]
+      when:
+        - taskflow_image == 'taskflow:local'
+        - "'docker.io/library/taskflow:local' not in (local_image.stdout | default(''))"
+      block:
+        - name: Copier l’archive OCI temporaire
+          ansible.builtin.copy:
+            src: /work/.taskflow/taskflow.tar
+            dest: "{{ workdir }}/taskflow.tar"
+            mode: '0600'
+        - name: Importer dans containerd
+          ansible.builtin.command: "/usr/local/bin/k3s ctr images import {{ workdir }}/taskflow.tar"
+        - name: Supprimer l’archive temporaire
+          ansible.builtin.file:
+            path: "{{ workdir }}/taskflow.tar"
+            state: absent
+
+    - name: Installer l’application et la supervision
+      ansible.builtin.include_tasks: platform.yml
+
+  handlers:
+    - name: Redémarrer K3s
+      ansible.builtin.systemd:
+        name: k3s
+        state: restarted
+        enabled: true
+        daemon_reload: true

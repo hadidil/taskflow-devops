@@ -1,0 +1,55 @@
+rule_files: [config/alerts.yml]
+evaluation_interval: 15s
+
+tests:
+  - name: incident dev et trafic normal en staging et prod
+    interval: 15s
+    input_series:
+      - series: 'up{job="taskflow",namespace="dev",instance="dev-1"}'
+        values: '0+0x20'
+      - series: 'up{job="taskflow",namespace="staging",instance="staging-1"}'
+        values: '1+0x20'
+      - series: 'up{job="taskflow",namespace="prod",instance="prod-1"}'
+        values: '1+0x20'
+      - series: 'taskflow_http_requests_total{job="taskflow",namespace="staging",route="/api/tasks",status="200"}'
+        values: '0+27x20'
+      - series: 'taskflow_http_requests_total{job="taskflow",namespace="staging",route="/api/tasks",status="500"}'
+        values: '0+3x20'
+      - series: 'taskflow_http_request_duration_seconds_bucket{job="taskflow",namespace="prod",route="/api/tasks",le="0.25"}'
+        values: '0+1x20'
+      - series: 'taskflow_http_request_duration_seconds_bucket{job="taskflow",namespace="prod",route="/api/tasks",le="0.5"}'
+        values: '0+30x20'
+      - series: 'taskflow_http_request_duration_seconds_bucket{job="taskflow",namespace="prod",route="/api/tasks",le="+Inf"}'
+        values: '0+30x20'
+    alert_rule_test:
+      - eval_time: 30s
+        alertname: TaskFlowUnavailable
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: TaskFlowUnavailable
+        exp_alerts:
+          - exp_labels: {namespace: dev, severity: critical}
+            exp_annotations: {summary: "TaskFlow indisponible dans dev"}
+      - eval_time: 2m
+        alertname: TaskFlowHighErrorRate
+        exp_alerts:
+          - exp_labels: {namespace: staging, severity: critical}
+            exp_annotations: {summary: "Plus de 5 % de réponses 5xx dans staging"}
+      - eval_time: 2m
+        alertname: TaskFlowHighLatency
+        exp_alerts:
+          - exp_labels: {namespace: prod, severity: warning}
+            exp_annotations: {summary: "La latence p95 dépasse 300 ms dans prod"}
+  - name: absence totale des cibles dev
+    interval: 15s
+    input_series:
+      - series: 'up{job="taskflow",namespace="staging"}'
+        values: '1+0x20'
+      - series: 'up{job="taskflow",namespace="prod"}'
+        values: '1+0x20'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: TaskFlowUnavailable
+        exp_alerts:
+          - exp_labels: {namespace: dev, severity: critical, job: taskflow}
+            exp_annotations: {summary: "TaskFlow indisponible dans dev"}

@@ -1,0 +1,27 @@
+apiVersion: apiserver.config.k8s.io/v1beta1
+kind: AuthenticationConfiguration
+anonymous:
+  enabled: true
+  conditions:
+    - path: /livez
+    - path: /readyz
+    - path: /healthz
+jwt:
+  - issuer:
+      url: https://token.actions.githubusercontent.com
+      audiences: [taskflow-k3s]
+    claimValidationRules:
+      - claim: repository_id
+        requiredValue: "1515602403"
+      - expression: >-
+          (claims.ref == 'refs/heads/main' && claims.environment in ['staging', 'prod'])
+          || (claims.ref == 'refs/heads/develop' && claims.environment == 'dev')
+        message: Branche incompatible avec cet environnement.
+      - expression: >-
+          claims.job_workflow_ref == 'hadidil/taskflow-devops/.github/workflows/deploy.yml@' + claims.ref
+          && claims.workflow_ref == 'hadidil/taskflow-devops/.github/workflows/ci.yml@' + claims.ref
+          && claims.event_name in ['push', 'workflow_dispatch']
+        message: Workflow de déploiement TaskFlow requis.
+    claimMappings:
+      username:
+        expression: "'github-taskflow:' + claims.environment"
