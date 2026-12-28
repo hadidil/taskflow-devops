@@ -37,7 +37,7 @@ variable "api_source_ranges" {
   type    = list(string)
   default = []
   validation {
-    condition     = alltrue([for range in var.api_source_ranges : can(cidrhost(range, 0))])
-    error_message = "Fournir uniquement des CIDR valides pour l'API Kubernetes."
+    condition     = alltrue([for range in var.api_source_ranges : can(regex("^[0-9.]+/32$", range)) && can(cidrhost(range, 0))])
+    error_message = "Fournir uniquement des adresses IPv4 /32 pour l'API Kubernetes."
   }
 }

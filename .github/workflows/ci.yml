@@ -102,6 +102,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read
     if: github.ref == 'refs/heads/develop' && needs.docker.outputs.release != ''
     uses: ./.github/workflows/deploy.yml
     with:
@@ -114,6 +115,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read
     if: github.ref == 'refs/heads/main' && needs.docker.outputs.release != ''
     uses: ./.github/workflows/deploy.yml
     with:
@@ -126,6 +128,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read
     if: github.ref == 'refs/heads/main' && needs.docker.outputs.release != ''
     uses: ./.github/workflows/deploy.yml
     with:
@@ -138,6 +141,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
+      packages: read
     uses: ./.github/workflows/deploy.yml
     with:
       target: prod
